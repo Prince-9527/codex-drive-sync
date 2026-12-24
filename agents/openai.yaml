@@ -1,0 +1,6 @@
+interface:
+  display_name: "Codex 云盘双向同步"
+  short_description: "同步项目聊天和工作进度，生成可离线查看的交接记录"
+  default_prompt: "使用 $codex-drive-sync 双向同步项目聊天和进度，报告结果。"
+policy:
+  allow_implicit_invocation: false

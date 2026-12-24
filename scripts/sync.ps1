@@ -1,4 +1,5 @@
-﻿param([Parameter(Mandatory=$true)][string]$Config,[string]$SessionRoot,[string]$DataRoot,[string]$ImportFile,[string]$RemoteName)
+﻿param([Parameter(Mandatory=$true)][string]$Config,[string]$SessionRoot,[string]$DataRoot,[string]$ImportFile,[string]$RemoteName,
+      [switch]$ReportProjects, [switch]$PullOnly)
 $Config=(Resolve-Path -LiteralPath $Config).Path
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Web.Extensions
@@ -30,7 +31,12 @@ foreach($line in [IO.File]::ReadAllLines((Join-Path $Config 'projects.txt'))){
  if(!(Test-Path -LiteralPath $path -PathType Container)){throw "找不到项目 $path"}
  $dir=Join-Path $DataRoot ($key+'-'+[IO.Path]::GetFileName($path))
  [void][IO.Directory]::CreateDirectory($dir)
+ if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked handoff directory' }
  $projects+= [pscustomobject]@{Path=$path;Dir=$dir}
+ if ($ReportProjects) {
+  $details = [ordered]@{key=$key; path=$path; dir=$dir}
+  Write-Output ('CDS-PROJECT ' + (ConvertTo-Json -InputObject $details -Compress))
+ }
 }
 function Save-Text($file,$body){
  if([IO.File]::Exists($file) -and [IO.File]::ReadAllText($file) -ceq $body){return}
@@ -52,11 +58,27 @@ function Export-Chat($file){
   $dest=Join-Path $p.Dir "$id.md"
   $b=New-Object Text.StringBuilder
   $last='';$ask='';$answer='';$done=$false
+  $handoffTurn=$false
   while($null -ne ($line=$r.ReadLine())){
-   if($line.Substring(0,[Math]::Min(500,$line.Length)) -notmatch '"type"\s*:\s*"response_item".*?"type"\s*:\s*"message"'){continue}
+   $head=$line.Substring(0,[Math]::Min(500,$line.Length))
+   if ($head -match '"type"\s*:\s*"event_msg".*?"type"\s*:\s*"task_started"') {
+    $handoffTurn=$false
+    continue
+   }
+   if ($head -notmatch '"type"\s*:\s*"response_item".*?"type"\s*:\s*"(message|function_call_output)"'){continue}
+   # Desktop delegation prompts can be function results instead of user messages.
+   if ($Matches[1] -eq 'function_call_output' -and $head -notmatch '"(create_thread|send_message_to_thread)"') {continue}
    $a=$json.DeserializeObject($line)
    $m=$a.payload
+   if ($m.type -eq 'function_call_output') {
+    if ($m.namespace -eq 'codex_app' -and $m.name -in 'create_thread','send_message_to_thread' -and
+        $m.output -match '(?s)^\s*<codex_delegation>.*?<input>\s*(\[codex-drive-sync:sidebar:v1\]|为「[^\r\n]+」建立一条从 Google Drive 交接副本接续工作的聊天。)') {
+     $handoffTurn=$true
+    }
+    continue
+   }
    if($m.type -ne 'message' -or $m.role -notin 'user','assistant'){continue}
+   if ($handoffTurn -and $m.role -eq 'assistant') {continue}
    $parts=foreach($item in $m.content){
     if($item.type -eq 'input_image'){'[图片未导出，请查阅原始附件]';continue}
     if($item.type -notin 'input_text','output_text','text'){continue}
@@ -69,6 +91,10 @@ function Export-Chat($file){
    }
    $msg=($parts -join "`r`n").Trim()
    if(!$msg){continue}
+   if ($m.role -eq 'user') {
+    $handoffTurn = $msg -match '^(\[codex-drive-sync:sidebar:v1\]|为「[^\r\n]+」建立一条从 Google Drive 交接副本接续工作的聊天。)'
+    if ($handoffTurn) {continue}
+   }
    $last=([datetimeoffset]::Parse($a.timestamp)).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
    if($m.role -eq 'user'){$role='用户';$ask=$msg;$answer='';$done=$false}
    elseif($m.phase -eq 'commentary'){$role='进度';if(!$done){$answer=$msg}}
@@ -123,7 +149,9 @@ if($ImportFile){
  }elseif($incoming -eq $lastTime -and $old -cne $chunks[1].TrimEnd()){throw "Conflict $id"}
 }
 $count=0;$errorsFound=0
-if(Test-Path -LiteralPath $SessionRoot){
+if($PullOnly){
+ Write-Host '仅拉取云端更新。'
+}elseif(Test-Path -LiteralPath $SessionRoot){
  foreach($file in Get-ChildItem -LiteralPath $SessionRoot -Filter '*.jsonl' -File -Recurse){
   try{Export-Chat $file.FullName}catch{$errorsFound++;Write-Warning "$($file.Name) $($_.Exception.GetType().Name) 行 $($_.InvocationInfo.ScriptLineNumber) 导出异常，原记录保留。"}
  }
